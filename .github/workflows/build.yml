@@ -27,10 +27,10 @@ jobs:
         run: |
           set -e
           gcc -O2 -Wall -Wextra -s -static -mwindows \
-            -o pytest.exe main.c proxy.c tray_win.c config_win.c filter.c \
+            -o pytest.exe main.c proxy.c tray_win.c config_win.c filter.c routing.c \
             -lws2_32 -luser32 -lshell32 -ladvapi32
           gcc -O2 -Wall -Wextra -s -I. \
-            -o test_proxy.exe tests/test_main.c proxy.c filter.c -lws2_32
+            -o test_proxy.exe tests/test_main.c proxy.c filter.c routing.c -lws2_32
           ls -l pytest.exe test_proxy.exe
 
       - name: 代理功能测试
@@ -45,7 +45,7 @@ jobs:
 
             Start-Process python -ArgumentList '-m','http.server','18081','--directory','www' -WindowStyle Hidden
             Start-Sleep -Milliseconds 800
-            Start-Process .\test_proxy.exe -ArgumentList '18080' -WindowStyle Hidden -RedirectStandardError proxy_err.log
+            Start-Process .\test_proxy.exe -ArgumentList '-p','18080' -WindowStyle Hidden -RedirectStandardError proxy_err.log
             Start-Sleep -Seconds 2
 
             # 1. HTTP 绝对 URI 转发
@@ -101,7 +101,7 @@ jobs:
             Get-Process test_proxy -ErrorAction SilentlyContinue | Stop-Process -Force
             Start-Sleep -Milliseconds 500
             Set-Content -NoNewline -Path domains.txt -Value "blocked.example.com`r`nsub.blocked.example.com`r`n"
-            Start-Process .\test_proxy.exe -ArgumentList '18080','blacklist','domains.txt','access_test.log' -WindowStyle Hidden -RedirectStandardError proxy_err2.log
+            Start-Process .\test_proxy.exe -ArgumentList '-p','18080','-m','blacklist','-l','domains.txt','-a','access_test.log' -WindowStyle Hidden -RedirectStandardError proxy_err2.log
             Start-Sleep -Seconds 2
 
             # 7. 黑名单拦截（HTTP / 子域名 / CONNECT），未列入的放行
@@ -132,7 +132,7 @@ jobs:
             Get-Process test_proxy -ErrorAction SilentlyContinue | Stop-Process -Force
             Start-Sleep -Milliseconds 500
             Set-Content -NoNewline -Path wl.txt -Value "# only example.com`r`nEXAMPLE.com`r`n"
-            Start-Process .\test_proxy.exe -ArgumentList '18080','whitelist','wl.txt' -WindowStyle Hidden -RedirectStandardError proxy_err3.log
+            Start-Process .\test_proxy.exe -ArgumentList '-p','18080','-m','whitelist','-l','wl.txt' -WindowStyle Hidden -RedirectStandardError proxy_err3.log
             Start-Sleep -Seconds 2
 
             # 9. 白名单：未列入一律拦截，列入的放行
@@ -144,8 +144,51 @@ jobs:
             if ($code -ne '200') { throw "whitelist-allow: $code" }
             Write-Host "9. whitelist OK"
 
+            # 重启：18090 充当二级代理，18080 主代理 upstream 指向它
+            Get-Process test_proxy -ErrorAction SilentlyContinue | Stop-Process -Force
+            Start-Sleep -Milliseconds 500
+            Set-Content -NoNewline -Path up_list.txt -Value "127.0.0.1`r`nexample.com`r`n"
+            Start-Process .\test_proxy.exe -ArgumentList '-p','18090','-a','up_acc.log' -WindowStyle Hidden -RedirectStandardError proxy_up.log
+            Start-Sleep -Milliseconds 500
+            Start-Process .\test_proxy.exe -ArgumentList '-p','18080','-u','127.0.0.1:18090','-L','up_list.txt' -WindowStyle Hidden -RedirectStandardError proxy_err4.log
+            Start-Sleep -Seconds 2
+
+            # 10. 名单内域名经上游转发（HTTP）
+            $code = curl.exe -sS -x http://127.0.0.1:18080 http://127.0.0.1:18081/index.html -o NUL -w "%{http_code}"
+            diag "10 chain-http code=$code"
+            if ($code -ne '200') { throw "chain-http: $code" }
+
+            # 11. 名单内域名经上游转发（CONNECT 链式隧道）
+            $code = curl.exe -sS --max-time 20 -x http://127.0.0.1:18080 https://example.com/ -o NUL -w "%{http_code}"
+            diag "11 chain-connect code=$code"
+            if ($code -ne '200') { throw "chain-connect: $code" }
+            $upacc = Get-Content up_acc.log -Raw
+            $flat2 = $upacc -replace "(`r|`n)", ' | '
+            diag "11 upacc=$flat2"
+            if (-not $upacc.Contains('GET 127.0.0.1:18081')) { throw 'chain-http: not via upstream' }
+            if (-not $upacc.Contains('CONNECT example.com:443')) { throw 'chain-connect: not via upstream' }
+            Write-Host "10/11. upstream chain OK"
+
+            # 12. 未列入名单 → 直连旁路（上游日志不应出现 localhost 请求）
+            $code = curl.exe -sS -x http://127.0.0.1:18080 http://localhost:18081/index.html -o NUL -w "%{http_code}"
+            diag "12 direct-bypass code=$code"
+            if ($code -ne '200') { throw "direct-bypass: $code" }
+            $upacc = Get-Content up_acc.log -Raw
+            if ($upacc.Contains('GET localhost:18081')) { throw 'direct-bypass: went via upstream' }
+            Write-Host "12. direct bypass OK"
+
+            # 13. 二级代理不可用 → 502
+            Get-Process test_proxy -ErrorAction SilentlyContinue | Stop-Process -Force
+            Start-Sleep -Milliseconds 500
+            Start-Process .\test_proxy.exe -ArgumentList '-p','18080','-u','127.0.0.1:18099','-L','up_list.txt' -WindowStyle Hidden -RedirectStandardError proxy_err5.log
+            Start-Sleep -Seconds 2
+            $code = curl.exe -sS --max-time 20 -x http://127.0.0.1:18080 http://127.0.0.1:18081/index.html -o NUL -w "%{http_code}"
+            diag "13 upstream-dead code=$code"
+            if ($code -ne '502') { throw "upstream-dead: $code" }
+            Write-Host "13. upstream-dead 502 OK"
+
             Write-Host '--- proxy stderr ---'
-            Get-Content proxy_err.log, proxy_err2.log, proxy_err3.log -ErrorAction SilentlyContinue
+            Get-Content proxy_err.log, proxy_err2.log, proxy_err3.log, proxy_up.log, proxy_err4.log, proxy_err5.log -ErrorAction SilentlyContinue
           } catch {
             diag "FAILED: $($_.Exception.Message)"
             throw
@@ -161,7 +204,11 @@ jobs:
             proxy_err.log
             proxy_err2.log
             proxy_err3.log
+            proxy_up.log
+            proxy_err4.log
+            proxy_err5.log
             access_test.log
+            up_acc.log
           if-no-files-found: ignore
 
       - name: 清理测试进程

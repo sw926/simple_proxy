@@ -6,6 +6,7 @@
 #include "proxy.h"
 #include "config_win.h"
 #include "filter.h"
+#include "routing.h"
 
 #define WM_TRAY (WM_APP + 1)
 
@@ -16,14 +17,19 @@
 #define IDM_QUIT      1004
 #define IDM_VIEWLOG   1005
 #define IDM_VIEWLIST  1006
+#define IDM_VIEWUPLIST 1007
 
 static HWND   g_hwnd;
 static HICON  g_icon;
 static UINT   g_msg_taskbar_created;
 static int    g_ok;              /* 代理是否在监听 */
 static wchar_t g_status[128];
+static wchar_t g_up_disp[160];   /* 状态行后缀：“ · 二级代理 → addr” 或空 */
 
 static CRITICAL_SECTION g_log_lock;
+static CRITICAL_SECTION g_cfg_lock;      /* 保护 g_filter_mode / g_block_list */
+static filter_list *g_block_list;
+static int g_filter_mode = FILTER_OFF;
 
 /* ---------- 日志：带时间戳追加到 exe 目录下的文件，超 1MB 截断 ---------- */
 
@@ -63,25 +69,65 @@ static void access_log_cb(const char *line) {
     append_log_file(L"access.log", line);
 }
 
-/* ---------- 应用配置：访问日志开关 + 域名过滤 ---------- */
+/* ---------- 应用配置：访问日志 + 黑/白名单 + 二级代理 ---------- */
+
+/* 黑/白名单判定：模式 + 列表整体在锁内读取，保证重载期间的一致性 */
+static int block_check_cb(const char *host) {
+    int mode, hit;
+    EnterCriticalSection(&g_cfg_lock);
+    mode = g_filter_mode;
+    LeaveCriticalSection(&g_cfg_lock);
+    if (mode == FILTER_OFF) return 0;
+    if (!host || !*host) return 0;
+    if (strlen(host) >= 256) return mode == FILTER_BLACKLIST ? 0 : 1;
+    EnterCriticalSection(&g_cfg_lock);
+    hit = filter_match(g_block_list, host);
+    LeaveCriticalSection(&g_cfg_lock);
+    return mode == FILTER_BLACKLIST ? hit : !hit;
+}
 
 static void apply_config(app_config *cfg) {
+    char err[160], b[192];
+    int n;
+
     proxy_set_access_log(cfg->log_enabled ? access_log_cb : NULL);
-    filter_set_mode(cfg->filter_mode);
-    filter_clear();
+
+    /* 黑/白名单 */
+    EnterCriticalSection(&g_cfg_lock);
+    g_filter_mode = cfg->filter_mode;
+    LeaveCriticalSection(&g_cfg_lock);
+    filter_clear(g_block_list);
     if (cfg->filter_mode != FILTER_OFF) {
-        int n = filter_load_file(cfg->filter_file);
-        if (n < 0) {
+        n = filter_load(g_block_list, cfg->filter_file);
+        if (n < 0)
             log_to_file("域名列表文件打开失败");
-        } else {
-            char b[96];
+        else {
             snprintf(b, sizeof b, "域名过滤开启(%s)，载入 %d 条",
                      cfg->filter_mode == FILTER_BLACKLIST ? "黑名单" : "白名单", n);
             log_to_file(b);
         }
-        proxy_set_filter(filter_blocked);
-    } else {
-        proxy_set_filter(NULL);
+    }
+    proxy_set_filter(block_check_cb);
+
+    /* 二级代理 */
+    n = routing_set(cfg->upstream[0] ? cfg->upstream : NULL,
+                    cfg->upstream_file, cfg->port, err, (int)sizeof err);
+    if (n < 0) {
+        log_to_file(err);
+    } else if (cfg->upstream[0]) {
+        snprintf(b, sizeof b, "二级代理已启用(%s)，白名单载入 %d 条",
+                 cfg->upstream, n);
+        log_to_file(b);
+    }
+    proxy_set_upstream(routing_lookup);
+
+    /* 状态行后缀 */
+    g_up_disp[0] = 0;
+    if (cfg->upstream[0]) {
+        wchar_t upw[128];
+        if (MultiByteToWideChar(CP_UTF8, 0, cfg->upstream, -1, upw, 128))
+            _snwprintf(g_up_disp, 159, L"  · 二级代理 → %s", upw);
+        g_up_disp[159] = 0;
     }
 }
 
@@ -111,7 +157,8 @@ static void set_status(int ok, const char *err_utf8) {
     wchar_t errw[128];
     g_ok = ok;
     if (ok) {
-        _snwprintf(g_status, 127, L"运行中  127.0.0.1:%d", proxy_port());
+        _snwprintf(g_status, 127, L"运行中  127.0.0.1:%d%s",
+                   proxy_port(), g_up_disp);
     } else if (err_utf8 && MultiByteToWideChar(CP_UTF8, 0, err_utf8, -1, errw, 128)) {
         _snwprintf(g_status, 127, L"启动失败：%s", errw);
     } else {
@@ -172,6 +219,7 @@ static void show_menu(void) {
     AppendMenuW(m, MF_STRING, IDM_EDIT, L"编辑配置");
     AppendMenuW(m, MF_STRING, IDM_VIEWLOG, L"查看日志");
     AppendMenuW(m, MF_STRING, IDM_VIEWLIST, L"查看黑/白名单");
+    AppendMenuW(m, MF_STRING, IDM_VIEWUPLIST, L"查看二级代理名单");
     AppendMenuW(m, MF_STRING, IDM_RELOAD, L"重新加载配置");
     AppendMenuW(m, MF_STRING | (config_autostart_enabled() ? MF_CHECKED : 0),
                 IDM_AUTOSTART, L"开机自启动");
@@ -223,6 +271,16 @@ static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (GetFileAttributesW(cfg.filter_file) == INVALID_FILE_ATTRIBUTES)
                 create_list_template(cfg.filter_file);
             open_in_notepad(cfg.filter_file);
+            break;
+        }
+        case IDM_VIEWUPLIST: {
+            app_config cfg;
+            config_load(&cfg);
+            if (cfg.upstream_file[0] &&
+                GetFileAttributesW(cfg.upstream_file) == INVALID_FILE_ATTRIBUTES)
+                create_list_template(cfg.upstream_file);
+            if (cfg.upstream_file[0])
+                open_in_notepad(cfg.upstream_file);
             break;
         }
         case IDM_RELOAD:
@@ -320,8 +378,10 @@ int tray_run(HINSTANCE hInst) {
     }
 
     InitializeCriticalSection(&g_log_lock);
+    InitializeCriticalSection(&g_cfg_lock);
     proxy_set_log(log_to_file);
-    filter_init();
+    g_block_list = filter_create();
+    routing_init();
 
     config_load(&cfg);
     apply_config(&cfg);
@@ -356,7 +416,9 @@ int tray_run(HINSTANCE hInst) {
 
     proxy_stop();
     if (g_icon) DestroyIcon(g_icon);
+    filter_destroy(g_block_list);
     DeleteCriticalSection(&g_log_lock);
+    DeleteCriticalSection(&g_cfg_lock);
     nc_cleanup();
     if (mutex) {
         ReleaseMutex(mutex);

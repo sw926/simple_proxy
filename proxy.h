@@ -16,6 +16,14 @@ void proxy_set_access_log(void (*fn)(const char *line));
  * 工作线程调用，需线程安全；NULL 表示不过滤。 */
 void proxy_set_filter(int (*fn)(const char *host));
 
+/* 二级代理路由回调：命中时返回 1 并把上游 "host:port" 写入 out，返回 0 = 直连。
+ * 工作线程调用，需线程安全；NULL = 全部直连。 */
+void proxy_set_upstream(int (*fn)(const char *host, char *out, int outsz));
+
+/* 解析 "host:port" / "host" / "[IPv6]:port"（port 缺省取 def_port）。
+ * 返回 1 = 成功；port 需调用方再校验 1-65535。 */
+int proxy_parse_authority(const char *a, char *host, size_t hsz, int *port, int def_port);
+
 /* 在 127.0.0.1:port 启动监听与工作线程。
  * 成功返回 0；失败返回 -1 并把原因写入 errbuf。 */
 int proxy_start(int port, char *errbuf, int errbuf_len);

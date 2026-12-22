@@ -24,10 +24,14 @@
 static void (*g_log)(const char *) = NULL;
 static void (*g_access)(const char *) = NULL;
 static int (*g_filter)(const char *) = NULL;
+static int (*g_upstream)(const char *host, char *out, int outsz) = NULL;
 
 void proxy_set_log(void (*fn)(const char *)) { g_log = fn; }
 void proxy_set_access_log(void (*fn)(const char *)) { g_access = fn; }
 void proxy_set_filter(int (*fn)(const char *)) { g_filter = fn; }
+void proxy_set_upstream(int (*fn)(const char *host, char *out, int outsz)) {
+    g_upstream = fn;
+}
 
 static void logf_(const char *fmt, ...) {
     char buf[512];
@@ -39,12 +43,13 @@ static void logf_(const char *fmt, ...) {
     g_log(buf);
 }
 
-/* 访问日志：method host:port [BLOCKED] */
-static void log_access(const char *method, const char *host, int port, int blocked) {
+/* 访问日志：method host:port [BLOCKED] [UP] */
+static void log_access(const char *method, const char *host, int port,
+                       int blocked, int via_up) {
     char line[640];
     if (!g_access) return;
-    snprintf(line, sizeof line, "%s %s:%d%s", method, host, port,
-             blocked ? " BLOCKED" : "");
+    snprintf(line, sizeof line, "%s %s:%d%s%s", method, host, port,
+             blocked ? " BLOCKED" : "", via_up ? " UP" : "");
     g_access(line);
 }
 
@@ -94,6 +99,28 @@ static void send_simple(nc_socket s, int code, const char *reason) {
 static int is_loopback_host(const char *h) {
     return !strcmp(h, "127.0.0.1") || !strcmp(h, "localhost") ||
            !strcmp(h, "::1") || !strcmp(h, "[::1]");
+}
+
+/* 上游对 CONNECT 的应答是否 2xx（首行 "HTTP/1.x 2xx ..."） */
+static int upstream_reply_ok(const char *buf, size_t head_len) {
+    const char *sp, *lim;
+    if (head_len < 12 || !ci_equal(buf, "http/", 5)) return 0;
+    lim = buf + (head_len < 16 ? head_len : 16);
+    sp = memchr(buf, ' ', (size_t)(lim - buf));
+    if (!sp || sp + 4 > buf + head_len) return 0;
+    return sp[1] == '2' && sp[2] >= '0' && sp[2] <= '9' &&
+           sp[3] >= '0' && sp[3] <= '9';
+}
+
+/* 构造绝对 URI 请求目标（代理链要求）。返回写入长度；超 cap 返回该长度。 */
+static int build_abs_target(const char *host, int port, const char *origin,
+                            char *out, size_t cap) {
+    int v6 = strchr(host, ':') != NULL;
+    if (v6)
+        return port == 80 ? snprintf(out, cap, "http://[%s]%s", host, origin)
+                          : snprintf(out, cap, "http://[%s]:%d%s", host, port, origin);
+    return port == 80 ? snprintf(out, cap, "http://%s%s", host, origin)
+                      : snprintf(out, cap, "http://%s:%d%s", host, port, origin);
 }
 
 /* 连接 host:port：getaddrinfo + 非阻塞 connect + select 限时 */
@@ -208,6 +235,11 @@ static int split_authority(const char *a, size_t alen,
     return 1;
 }
 
+int proxy_parse_authority(const char *a, char *host, size_t hsz, int *port, int def_port) {
+    if (!a) return 0;
+    return split_authority(a, strlen(a), host, hsz, port, def_port);
+}
+
 /* http://host[:port]/rest → host / port / origin 路径 */
 static int parse_absolute(const char *t, char *host, size_t hsz,
                           int *port, const char **origin) {
@@ -270,9 +302,9 @@ static int header_skipped(const char *line, size_t llen) {
     return 0;
 }
 
-/* 重写请求头：绝对 URI → origin-form、剔除逐跳头、补 Connection: close。
- * 返回新长度；0 表示失败。 */
-static size_t rebuild_head(const char *in, size_t head_len, const char *origin,
+/* 重写请求头：请求行替换为 reqtarget（直连=origin 路径 / 二级代理=绝对 URI）、
+ * 剔除逐跳头、补 Connection: close。返回新长度；0 表示失败。 */
+static size_t rebuild_head(const char *in, size_t head_len, const char *reqtarget,
                            char *out, size_t outcap) {
     const char *sp1 = strchr(in, ' ');
     const char *sp2 = sp1 ? strchr(sp1 + 1, ' ') : NULL;
@@ -284,7 +316,7 @@ static size_t rebuild_head(const char *in, size_t head_len, const char *origin,
     mlen = (size_t)(sp1 - in);          /* method */
     vlen = (size_t)(p1 - sp2 - 1);      /* version */
     if (vlen == 0) return 0;
-    olen = strlen(origin);
+    olen = strlen(reqtarget);
 
     o = 0;
     if (o + mlen + 1 + olen + 1 + vlen + 2 >= outcap) return 0;
@@ -379,10 +411,11 @@ static void client_run(nc_socket c) {
     char *out = malloc(OUT_HEAD);
     char host[512], portstr[8];
     char method[16], target[9216], version[16];
+    char upaddr[600], abst[9800];
     size_t head_len = 0, total = 0, olen = 0;
     nc_socket up = NC_INVALID;
-    int r, port;
-    const char *origin = NULL;
+    int r, port, via_up = 0, abs_uri;
+    const char *origin = NULL, *reqtarget;
 
     if (!in || !out) goto done;
 
@@ -398,6 +431,7 @@ static void client_run(nc_socket c) {
 
     if (strcmp(method, "CONNECT") == 0) {
         /* --- CONNECT 隧道（HTTPS 等） --- */
+        int blocked;
         if (!split_authority(target, strlen(target), host, sizeof host, &port, 443)) {
             send_simple(c, 400, "Bad Target");
             goto done;
@@ -406,14 +440,72 @@ static void client_run(nc_socket c) {
             send_simple(c, 400, "Proxy Loop");
             goto done;
         }
-        {
-            int blocked = g_filter && g_filter(host);
-            log_access("CONNECT", host, port, blocked);
-            if (blocked) {
-                send_simple(c, 403, "Forbidden");
+        blocked = g_filter && g_filter(host);
+        via_up = !blocked && g_upstream &&
+                 g_upstream(host, upaddr, (int)sizeof upaddr);
+        log_access("CONNECT", host, port, blocked, via_up);
+        if (blocked) {
+            send_simple(c, 403, "Forbidden");
+            goto done;
+        }
+
+        if (via_up) {
+            /* --- 经二级代理建立隧道 --- */
+            char uhost[512], req[1200], *rbuf;
+            int uport, n;
+            size_t rhlen = 0, rtotal = 0;
+            if (!proxy_parse_authority(upaddr, uhost, sizeof uhost, &uport, 0) ||
+                uport < 1 || uport > 65535) {
+                send_simple(c, 502, "Bad Gateway");
                 goto done;
             }
+            snprintf(portstr, sizeof portstr, "%d", uport);
+            up = nc_connect_host(uhost, portstr);
+            if (up == NC_INVALID) {
+                logf_("CONNECT %s:%d 经二级代理 %s 连接失败(%d)",
+                      host, port, upaddr, nc_last_error());
+                send_simple(c, 502, "Bad Gateway");
+                goto done;
+            }
+            n = snprintf(req, sizeof req,
+                         "CONNECT %s:%d HTTP/1.1\r\nHost: %s:%d\r\n"
+                         "Connection: close\r\n\r\n",
+                         host, port, host, port);
+            if (send_all(up, req, (size_t)n) != 0) {
+                send_simple(c, 502, "Bad Gateway");
+                goto done;
+            }
+            rbuf = malloc(MAX_HEAD + 1);
+            if (!rbuf) {
+                send_simple(c, 502, "Bad Gateway");
+                goto done;
+            }
+            nc_set_timeo(up, HEAD_TIMEOUT_SEC, SND_TIMEOUT_SEC);
+            r = recv_head(up, rbuf, MAX_HEAD, &rhlen, &rtotal);
+            if (r != 1 || !upstream_reply_ok(rbuf, rhlen)) {
+                logf_("CONNECT %s:%d 二级代理 %s 应答异常", host, port, upaddr);
+                free(rbuf);
+                send_simple(c, 502, "Bad Gateway");
+                goto done;
+            }
+            if (send_all(c, "HTTP/1.1 200 Connection Established\r\n\r\n",
+                         sizeof("HTTP/1.1 200 Connection Established\r\n\r\n") - 1) != 0) {
+                free(rbuf);
+                goto done;
+            }
+            /* 上游应答头后若带了多余字节，转入隧道 */
+            if (rtotal > rhlen &&
+                send_all(c, rbuf + rhlen, rtotal - rhlen) != 0) {
+                free(rbuf);
+                goto done;
+            }
+            free(rbuf);
+            nc_set_timeo(c, IDLE_TIMEOUT_SEC, SND_TIMEOUT_SEC);
+            nc_set_timeo(up, IDLE_TIMEOUT_SEC, SND_TIMEOUT_SEC);
+            pump(c, up);
+            goto done;
         }
+
         snprintf(portstr, sizeof portstr, "%d", port);
         up = nc_connect_host(host, portstr);
         if (up == NC_INVALID) {
@@ -434,9 +526,10 @@ static void client_run(nc_socket c) {
         goto done;
     }
 
-    /* --- 普通 HTTP 请求，直连目标 --- */
-    if (parse_absolute(target, host, sizeof host, &port, &origin)) {
-        ; /* 标准代理请求 */
+    /* --- 普通 HTTP 请求 --- */
+    abs_uri = parse_absolute(target, host, sizeof host, &port, &origin);
+    if (abs_uri) {
+        ; /* 标准代理请求（绝对 URI） */
     } else if (target[0] == '/') {
         /* origin-form + Host 兜底（部分客户端的写法） */
         if (!get_host_header(in, head_len, host, sizeof host, &port)) {
@@ -458,22 +551,52 @@ static void client_run(nc_socket c) {
     }
     {
         int blocked = g_filter && g_filter(host);
-        log_access(method, host, port, blocked);
+        via_up = !blocked && g_upstream &&
+                 g_upstream(host, upaddr, (int)sizeof upaddr);
+        log_access(method, host, port, blocked, via_up);
         if (blocked) {
             send_simple(c, 403, "Forbidden");
             goto done;
         }
     }
 
+    /* 请求目标：直连 = origin 路径；经二级代理 = 绝对 URI（代理链要求） */
+    reqtarget = origin;
+    if (via_up) {
+        if (!abs_uri) {
+            int alen = build_abs_target(host, port, origin, abst, sizeof abst);
+            if (alen <= 0 || (size_t)alen >= sizeof abst) {
+                send_simple(c, 400, "Bad Request");
+                goto done;
+            }
+            reqtarget = abst;
+        } else {
+            reqtarget = target; /* 原始绝对 URI */
+        }
+    }
+
     snprintf(portstr, sizeof portstr, "%d", port);
-    olen = rebuild_head(in, head_len, origin, out, OUT_HEAD);
+    olen = rebuild_head(in, head_len, reqtarget, out, OUT_HEAD);
     if (olen == 0) {
         send_simple(c, 400, "Bad Request");
         goto done;
     }
-    up = nc_connect_host(host, portstr);
+    if (via_up) {
+        char uhost[512];
+        int uport;
+        if (!proxy_parse_authority(upaddr, uhost, sizeof uhost, &uport, 0) ||
+            uport < 1 || uport > 65535) {
+            send_simple(c, 502, "Bad Gateway");
+            goto done;
+        }
+        snprintf(portstr, sizeof portstr, "%d", uport);
+        up = nc_connect_host(uhost, portstr);
+    } else {
+        up = nc_connect_host(host, portstr);
+    }
     if (up == NC_INVALID) {
-        logf_("%s %s:%d 连接失败(%d)", method, host, port, nc_last_error());
+        logf_("%s %s:%d%s 连接失败(%d)", method, host, port,
+              via_up ? " (经二级代理)" : "", nc_last_error());
         send_simple(c, 502, "Bad Gateway");
         goto done;
     }

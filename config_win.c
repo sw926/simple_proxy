@@ -19,17 +19,22 @@ void config_get_path(wchar_t *path, DWORD cap, const wchar_t *name) {
 static void create_template(const wchar_t *path) {
     static const char tpl[] =
         "; pytest 配置文件\r\n"
-        "; port        = HTTP 代理监听端口 (1-65535)\r\n"
-        "; log         = 是否记录访问日志: 0/1（写入 access.log）\r\n"
-        "; filter      = 域名过滤: off / blacklist(黑名单) / whitelist(白名单)\r\n"
-        "; filter_file = 域名列表文件（相对 exe 目录），每行一个域名，\r\n"
-        ";               自动匹配其子域名，# 开头为注释\r\n"
+        "; port         = HTTP 代理监听端口 (1-65535)\r\n"
+        "; log          = 是否记录访问日志: 0/1（写入 access.log）\r\n"
+        "; filter       = 域名过滤: off / blacklist(黑名单) / whitelist(白名单)\r\n"
+        "; filter_file  = 域名列表文件（相对 exe 目录），每行一个域名，\r\n"
+        ";                自动匹配其子域名，# 开头为注释\r\n"
+        "; upstream     = 二级代理地址 host:port（例: 127.0.0.1:8888），留空=关闭\r\n"
+        "; upstream_file= 二级代理域名白名单（相对 exe 目录，格式同 filter_file），\r\n"
+        ";                名单内的域名经二级代理转发，其余直连\r\n"
         "; 修改保存后，右键托盘图标 - 重新加载配置 即可生效\r\n"
         "[proxy]\r\n"
         "port=8080\r\n"
         "log=0\r\n"
         "filter=off\r\n"
-        "filter_file=domains.txt\r\n";
+        "filter_file=domains.txt\r\n"
+        "upstream=\r\n"
+        "upstream_file=upstream.txt\r\n";
     HANDLE f = CreateFileW(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS,
                            FILE_ATTRIBUTE_NORMAL, NULL);
     DWORD written = 0;
@@ -74,6 +79,18 @@ void config_load(app_config *cfg) {
         config_get_path(cfg->filter_file, MAX_PATH, raw);
     else
         cfg->filter_file[0] = 0;
+
+    GetPrivateProfileStringW(L"proxy", L"upstream", L"", raw, MAX_PATH, path);
+    if (!WideCharToMultiByte(CP_UTF8, 0, raw, -1,
+                             cfg->upstream, (int)sizeof cfg->upstream, NULL, NULL))
+        cfg->upstream[0] = 0;
+
+    GetPrivateProfileStringW(L"proxy", L"upstream_file", L"upstream.txt",
+                             raw, MAX_PATH, path);
+    if (raw[0])
+        config_get_path(cfg->upstream_file, MAX_PATH, raw);
+    else
+        cfg->upstream_file[0] = 0;
 }
 
 int config_autostart_enabled(void) {
