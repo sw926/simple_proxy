@@ -322,7 +322,7 @@ static size_t rebuild_head(const char *in, size_t head_len, const char *reqtarge
     if (o + mlen + 1 + olen + 1 + vlen + 2 >= outcap) return 0;
     memcpy(out + o, in, mlen); o += mlen;
     out[o++] = ' ';
-    memcpy(out + o, origin, olen); o += olen;
+    memcpy(out + o, reqtarget, olen); o += olen;
     out[o++] = ' ';
     memcpy(out + o, sp2 + 1, vlen); o += vlen;
     out[o++] = '\r'; out[o++] = '\n';
