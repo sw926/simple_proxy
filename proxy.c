@@ -43,12 +43,12 @@ static void logf_(const char *fmt, ...) {
     g_log(buf);
 }
 
-/* 访问日志：method host:port [BLOCKED] [UP] */
+/* 访问日志：method host:port code [BLOCKED] [UP]，code=0 表示未知 */
 static void log_access(const char *method, const char *host, int port,
-                       int blocked, int via_up) {
+                       int code, int blocked, int via_up) {
     char line[640];
     if (!g_access) return;
-    snprintf(line, sizeof line, "%s %s:%d%s%s", method, host, port,
+    snprintf(line, sizeof line, "%s %s:%d %d%s%s", method, host, port, code,
              blocked ? " BLOCKED" : "", via_up ? " UP" : "");
     g_access(line);
 }
@@ -101,15 +101,83 @@ static int is_loopback_host(const char *h) {
            !strcmp(h, "::1") || !strcmp(h, "[::1]");
 }
 
-/* 上游对 CONNECT 的应答是否 2xx（首行 "HTTP/1.x 2xx ..."） */
-static int upstream_reply_ok(const char *buf, size_t head_len) {
+/* 解析响应首行状态码（"HTTP/1.x NNN ..."），失败返回 0 */
+static int parse_status_code(const char *buf, size_t len) {
     const char *sp, *lim;
-    if (head_len < 12 || !ci_equal(buf, "http/", 5)) return 0;
-    lim = buf + (head_len < 16 ? head_len : 16);
+    if (len < 12 || !ci_equal(buf, "http/", 5)) return 0;
+    lim = buf + (len < 16 ? len : 16);
     sp = memchr(buf, ' ', (size_t)(lim - buf));
-    if (!sp || sp + 4 > buf + head_len) return 0;
-    return sp[1] == '2' && sp[2] >= '0' && sp[2] <= '9' &&
-           sp[3] >= '0' && sp[3] <= '9';
+    if (!sp || sp + 4 > buf + len) return 0;
+    if (sp[1] < '0' || sp[1] > '9' || sp[2] < '0' || sp[2] > '9' ||
+        sp[3] < '0' || sp[3] > '9') return 0;
+    return (sp[1] - '0') * 100 + (sp[2] - '0') * 10 + (sp[3] - '0');
+}
+
+/* 上游对 CONNECT 的应答是否 2xx */
+static int upstream_reply_ok(const char *buf, size_t head_len) {
+    return parse_status_code(buf, head_len) / 100 == 2;
+}
+
+/* 读取上游响应的状态行，把已读字节原样转发给客户端后返回状态码。
+ * buf 复用请求缓冲区；读不到/超时/畸形返回 0（已读内容照常转发）。 */
+static int sniff_response(nc_socket up, nc_socket c, char *buf, size_t cap) {
+    size_t len = 0;
+    for (;;) {
+        size_t i;
+        int code, n;
+        for (i = 0; i < len; i++)
+            if (buf[i] == '\n') {
+                code = parse_status_code(buf, len);
+                send_all(c, buf, len);
+                return code;
+            }
+        if (len >= cap) {
+            code = parse_status_code(buf, len);
+            send_all(c, buf, len);
+            return code;
+        }
+        n = recv(up, buf + len, (int)(cap - len), 0);
+        if (n <= 0) {
+            code = len ? parse_status_code(buf, len) : 0;
+            if (len) send_all(c, buf, len);
+            return code;
+        }
+        len += (size_t)n;
+    }
+}
+
+/* 请求是否还有未转发的 body（有则跳过嗅探，避免等无谓超时拖慢转发）。
+ * 有 Transfer-Encoding（chunked 等），或 Content-Length 大于已转发前缀时为真。 */
+static int request_body_pending(const char *in, size_t head_len, size_t forwarded) {
+    size_t p1 = 0, pos, end;
+    while (p1 + 1 < head_len && !(in[p1] == '\r' && in[p1 + 1] == '\n')) p1++;
+    pos = p1 + 2;
+    end = head_len - 2;
+    while (pos < end) {
+        const char *line = in + pos;
+        const char *le = memchr(line, '\n', end - pos);
+        size_t llen = le ? (size_t)(le - line) : end - pos;
+        if (llen) llen--;
+        if (llen > 18 && ci_equal(line, "transfer-encoding:", 18)) return 1;
+        if (llen > 15 && ci_equal(line, "content-length:", 15)) {
+            char v[24];
+            size_t vs = 15, ve = llen;
+            long cl;
+            while (vs < llen && (line[vs] == ' ' || line[vs] == '\t')) vs++;
+            while (ve > vs && (line[ve - 1] == ' ' || line[ve - 1] == '\t' ||
+                               line[ve - 1] == '\r')) ve--;
+            if (ve > vs && ve - vs < sizeof v) {
+                memcpy(v, line + vs, ve - vs);
+                v[ve - vs] = 0;
+                cl = strtol(v, NULL, 10);
+                if (cl > 0 && (size_t)cl > forwarded) return 1;
+            }
+            return 0; /* body 已全部随前缀转发 */
+        }
+        if (!le) break;
+        pos = (size_t)(le - in) + 1;
+    }
+    return 0;
 }
 
 /* 构造绝对 URI 请求目标（代理链要求）。返回写入长度；超 cap 返回该长度。 */
@@ -443,9 +511,9 @@ static void client_run(nc_socket c) {
         blocked = g_filter && g_filter(host);
         via_up = !blocked && g_upstream &&
                  g_upstream(host, upaddr, (int)sizeof upaddr);
-        log_access("CONNECT", host, port, blocked, via_up);
         if (blocked) {
             send_simple(c, 403, "Forbidden");
+            log_access("CONNECT", host, port, 403, 1, 0);
             goto done;
         }
 
@@ -457,6 +525,7 @@ static void client_run(nc_socket c) {
             if (!proxy_parse_authority(upaddr, uhost, sizeof uhost, &uport, 0) ||
                 uport < 1 || uport > 65535) {
                 send_simple(c, 502, "Bad Gateway");
+                log_access("CONNECT", host, port, 502, 0, 1);
                 goto done;
             }
             snprintf(portstr, sizeof portstr, "%d", uport);
@@ -465,6 +534,7 @@ static void client_run(nc_socket c) {
                 logf_("CONNECT %s:%d 经二级代理 %s 连接失败(%d)",
                       host, port, upaddr, nc_last_error());
                 send_simple(c, 502, "Bad Gateway");
+                log_access("CONNECT", host, port, 502, 0, 1);
                 goto done;
             }
             n = snprintf(req, sizeof req,
@@ -473,33 +543,34 @@ static void client_run(nc_socket c) {
                          host, port, host, port);
             if (send_all(up, req, (size_t)n) != 0) {
                 send_simple(c, 502, "Bad Gateway");
+                log_access("CONNECT", host, port, 502, 0, 1);
                 goto done;
             }
             rbuf = malloc(MAX_HEAD + 1);
             if (!rbuf) {
                 send_simple(c, 502, "Bad Gateway");
+                log_access("CONNECT", host, port, 502, 0, 1);
                 goto done;
             }
             nc_set_timeo(up, HEAD_TIMEOUT_SEC, SND_TIMEOUT_SEC);
             r = recv_head(up, rbuf, MAX_HEAD, &rhlen, &rtotal);
             if (r != 1 || !upstream_reply_ok(rbuf, rhlen)) {
-                logf_("CONNECT %s:%d 二级代理 %s 应答异常", host, port, upaddr);
+                logf_("CONNECT %s:%d 二级代理 %s 应答异常(码 %d)",
+                      host, port, upaddr, parse_status_code(rbuf, rhlen));
                 free(rbuf);
                 send_simple(c, 502, "Bad Gateway");
-                goto done;
-            }
-            if (send_all(c, "HTTP/1.1 200 Connection Established\r\n\r\n",
-                         sizeof("HTTP/1.1 200 Connection Established\r\n\r\n") - 1) != 0) {
-                free(rbuf);
-                goto done;
-            }
-            /* 上游应答头后若带了多余字节，转入隧道 */
-            if (rtotal > rhlen &&
-                send_all(c, rbuf + rhlen, rtotal - rhlen) != 0) {
-                free(rbuf);
+                log_access("CONNECT", host, port, 502, 0, 1);
                 goto done;
             }
             free(rbuf);
+            log_access("CONNECT", host, port, 200, 0, 1); /* 隧道已建立 */
+            if (send_all(c, "HTTP/1.1 200 Connection Established\r\n\r\n",
+                         sizeof("HTTP/1.1 200 Connection Established\r\n\r\n") - 1) != 0)
+                goto done;
+            /* 上游应答头后若带了多余字节，转入隧道 */
+            if (rtotal > rhlen &&
+                send_all(c, rbuf + rhlen, rtotal - rhlen) != 0)
+                goto done;
             nc_set_timeo(c, IDLE_TIMEOUT_SEC, SND_TIMEOUT_SEC);
             nc_set_timeo(up, IDLE_TIMEOUT_SEC, SND_TIMEOUT_SEC);
             pump(c, up);
@@ -511,8 +582,10 @@ static void client_run(nc_socket c) {
         if (up == NC_INVALID) {
             logf_("CONNECT %s:%d 连接失败(%d)", host, port, nc_last_error());
             send_simple(c, 502, "Bad Gateway");
+            log_access("CONNECT", host, port, 502, 0, 0);
             goto done;
         }
+        log_access("CONNECT", host, port, 200, 0, 0); /* 隧道已建立 */
         if (send_all(c, "HTTP/1.1 200 Connection Established\r\n\r\n",
                      sizeof("HTTP/1.1 200 Connection Established\r\n\r\n") - 1) != 0)
             goto done;
@@ -553,9 +626,9 @@ static void client_run(nc_socket c) {
         int blocked = g_filter && g_filter(host);
         via_up = !blocked && g_upstream &&
                  g_upstream(host, upaddr, (int)sizeof upaddr);
-        log_access(method, host, port, blocked, via_up);
         if (blocked) {
             send_simple(c, 403, "Forbidden");
+            log_access(method, host, port, 403, 1, 0);
             goto done;
         }
     }
@@ -567,6 +640,7 @@ static void client_run(nc_socket c) {
             int alen = build_abs_target(host, port, origin, abst, sizeof abst);
             if (alen <= 0 || (size_t)alen >= sizeof abst) {
                 send_simple(c, 400, "Bad Request");
+                log_access(method, host, port, 400, 0, 1);
                 goto done;
             }
             reqtarget = abst;
@@ -579,6 +653,7 @@ static void client_run(nc_socket c) {
     olen = rebuild_head(in, head_len, reqtarget, out, OUT_HEAD);
     if (olen == 0) {
         send_simple(c, 400, "Bad Request");
+        log_access(method, host, port, 400, 0, via_up);
         goto done;
     }
     if (via_up) {
@@ -587,6 +662,7 @@ static void client_run(nc_socket c) {
         if (!proxy_parse_authority(upaddr, uhost, sizeof uhost, &uport, 0) ||
             uport < 1 || uport > 65535) {
             send_simple(c, 502, "Bad Gateway");
+            log_access(method, host, port, 502, 0, 1);
             goto done;
         }
         snprintf(portstr, sizeof portstr, "%d", uport);
@@ -598,14 +674,27 @@ static void client_run(nc_socket c) {
         logf_("%s %s:%d%s 连接失败(%d)", method, host, port,
               via_up ? " (经二级代理)" : "", nc_last_error());
         send_simple(c, 502, "Bad Gateway");
+        log_access(method, host, port, 502, 0, via_up);
         goto done;
     }
-    if (send_all(up, out, olen) != 0) goto done;
-    /* 请求体前缀（recv_head 多读的部分） */
-    if (total > head_len && send_all(up, in + head_len, total - head_len) != 0)
+    if (send_all(up, out, olen) != 0) {
+        log_access(method, host, port, 0, 0, via_up);
         goto done;
-    nc_set_timeo(c, IDLE_TIMEOUT_SEC, SND_TIMEOUT_SEC);
-    nc_set_timeo(up, IDLE_TIMEOUT_SEC, SND_TIMEOUT_SEC);
+    }
+    /* 请求体前缀（recv_head 多读的部分） */
+    if (total > head_len && send_all(up, in + head_len, total - head_len) != 0) {
+        log_access(method, host, port, 0, 0, via_up);
+        goto done;
+    }
+    nc_set_timeo(up, HEAD_TIMEOUT_SEC, SND_TIMEOUT_SEC);
+    {
+        int code = 0;
+        if (!request_body_pending(in, head_len, total - head_len))
+            code = sniff_response(up, c, in, MAX_HEAD);
+        nc_set_timeo(c, IDLE_TIMEOUT_SEC, SND_TIMEOUT_SEC);
+        nc_set_timeo(up, IDLE_TIMEOUT_SEC, SND_TIMEOUT_SEC);
+        log_access(method, host, port, code, 0, via_up);
+    }
     pump(c, up);
 
 done:

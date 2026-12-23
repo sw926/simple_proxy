@@ -119,13 +119,13 @@ jobs:
             if ($code -ne '200') { throw "blacklist-pass: $code" }
             Write-Host "7. blacklist OK"
 
-            # 8. 访问日志内容
+            # 8. 访问日志内容（含 HTTP 状态码）
             $acc = Get-Content access_test.log -Raw
             $flat = $acc -replace "(`r|`n)", ' | '
             diag "8 accesslog=$flat"
-            if (-not $acc.Contains('GET blocked.example.com:80 BLOCKED')) { throw 'accesslog: missing blocked GET' }
-            if (-not $acc.Contains('CONNECT blocked.example.com:443 BLOCKED')) { throw 'accesslog: missing blocked CONNECT' }
-            if (-not $acc.Contains('GET 127.0.0.1:18081')) { throw 'accesslog: missing allowed GET' }
+            if (-not $acc.Contains('GET blocked.example.com:80 403 BLOCKED')) { throw 'accesslog: missing blocked GET' }
+            if (-not $acc.Contains('CONNECT blocked.example.com:443 403 BLOCKED')) { throw 'accesslog: missing blocked CONNECT' }
+            if (-not $acc.Contains('GET 127.0.0.1:18081 200')) { throw 'accesslog: missing allowed GET code' }
             Write-Host "8. access-log OK"
 
             # 重启代理：白名单模式
@@ -165,8 +165,8 @@ jobs:
             $upacc = Get-Content up_acc.log -Raw
             $flat2 = $upacc -replace "(`r|`n)", ' | '
             diag "11 upacc=$flat2"
-            if (-not $upacc.Contains('GET 127.0.0.1:18081')) { throw 'chain-http: not via upstream' }
-            if (-not $upacc.Contains('CONNECT example.com:443')) { throw 'chain-connect: not via upstream' }
+            if (-not $upacc.Contains('GET 127.0.0.1:18081 200')) { throw 'chain-http: not via upstream' }
+            if (-not $upacc.Contains('CONNECT example.com:443 200')) { throw 'chain-connect: not via upstream' }
             Write-Host "10/11. upstream chain OK"
 
             # 12. 未列入名单 → 直连旁路（上游日志不应出现 localhost 请求）
