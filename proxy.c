@@ -740,7 +740,7 @@ static unsigned __stdcall accept_thread(void *unused) {
 
 /* ---------------- 监听器启停 ---------------- */
 
-static nc_socket make_listener(int port, int *os_err) {
+static nc_socket make_listener(int port, int bind_lan, int *os_err) {
     struct sockaddr_in addr;
     int one = 1;
     nc_socket fd = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
@@ -748,7 +748,7 @@ static nc_socket make_listener(int port, int *os_err) {
     setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, (const char *)&one, (int)sizeof one);
     memset(&addr, 0, sizeof addr);
     addr.sin_family = AF_INET;
-    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK); /* 固定只监听本机 */
+    addr.sin_addr.s_addr = bind_lan ? htonl(INADDR_ANY) : htonl(INADDR_LOOPBACK);
     addr.sin_port = htons((unsigned short)port);
     if (bind(fd, (struct sockaddr *)&addr, sizeof addr) != 0 || listen(fd, 16) != 0) {
         *os_err = nc_last_error();
@@ -758,7 +758,7 @@ static nc_socket make_listener(int port, int *os_err) {
     return fd;
 }
 
-int proxy_start(int port, char *errbuf, int errbuf_len) {
+int proxy_start(int port, int bind_lan, char *errbuf, int errbuf_len) {
     int os_err = 0;
     nc_socket fd;
 
@@ -767,10 +767,11 @@ int proxy_start(int port, char *errbuf, int errbuf_len) {
         snprintf(errbuf, errbuf_len, "端口 %d 无效（需 1-65535）", port);
         return -1;
     }
-    fd = make_listener(port, &os_err);
+    fd = make_listener(port, bind_lan, &os_err);
     if (fd == NC_INVALID) {
         snprintf(errbuf, errbuf_len,
-                 "监听 127.0.0.1:%d 失败（端口被占用？错误码 %d）", port, os_err);
+                 "监听 %s:%d 失败（端口被占用？错误码 %d）",
+                 bind_lan ? "0.0.0.0" : "127.0.0.1", port, os_err);
         return -1;
     }
     g_srv.listen_fd = fd;

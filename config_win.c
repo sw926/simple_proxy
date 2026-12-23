@@ -20,6 +20,8 @@ static void create_template(const wchar_t *path) {
     static const char tpl[] =
         "; pytest 配置文件\r\n"
         "; port         = HTTP 代理监听端口 (1-65535)\r\n"
+        "; listen       = 监听范围: local(仅本机,默认) / all(局域网可用,\r\n"
+        ";                代理无鉴权，请仅在可信网络开启)\r\n"
         "; log          = 是否记录访问日志: 0/1（写入 access.log）\r\n"
         "; filter       = 域名过滤: off / blacklist(黑名单) / whitelist(白名单)\r\n"
         "; filter_file  = 域名列表文件（相对 exe 目录），每行一个域名，\r\n"
@@ -30,6 +32,7 @@ static void create_template(const wchar_t *path) {
         "; 修改保存后，右键托盘图标 - 重新加载配置 即可生效\r\n"
         "[proxy]\r\n"
         "port=8080\r\n"
+        "listen=local\r\n"
         "log=0\r\n"
         "filter=off\r\n"
         "filter_file=domains.txt\r\n"
@@ -65,6 +68,9 @@ void config_load(app_config *cfg) {
 
     cfg->port = (int)GetPrivateProfileIntW(L"proxy", L"port", CONFIG_DEFAULT_PORT, path);
     if (cfg->port < 1 || cfg->port > 65535) cfg->port = CONFIG_DEFAULT_PORT;
+
+    GetPrivateProfileStringW(L"proxy", L"listen", L"local", mode, 32, path);
+    cfg->listen_lan = wcseqi(mode, L"all") ? 1 : 0;
 
     cfg->log_enabled = GetPrivateProfileIntW(L"proxy", L"log", 0, path) != 0;
 

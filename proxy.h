@@ -24,9 +24,10 @@ void proxy_set_upstream(int (*fn)(const char *host, char *out, int outsz));
  * 返回 1 = 成功；port 需调用方再校验 1-65535。 */
 int proxy_parse_authority(const char *a, char *host, size_t hsz, int *port, int def_port);
 
-/* 在 127.0.0.1:port 启动监听与工作线程。
+/* 在 port 启动监听与工作线程。bind_lan 非 0 时监听 0.0.0.0（局域网可用），
+ * 否则仅监听 127.0.0.1。
  * 成功返回 0；失败返回 -1 并把原因写入 errbuf。 */
-int proxy_start(int port, char *errbuf, int errbuf_len);
+int proxy_start(int port, int bind_lan, char *errbuf, int errbuf_len);
 
 /* 停止监听（已建立的连接会继续服务到自然结束） */
 void proxy_stop(void);

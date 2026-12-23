@@ -8,6 +8,7 @@
 
 typedef struct {
     int port;                        /* [proxy] port */
+    int listen_lan;                  /* [proxy] listen：0=仅本机(默认) 1=0.0.0.0 局域网可用 */
     int log_enabled;                 /* [proxy] log：访问日志开关 */
     int filter_mode;                 /* [proxy] filter：FILTER_* */
     wchar_t filter_file[MAX_PATH];   /* [proxy] filter_file：列表绝对路径 */

@@ -187,8 +187,38 @@ jobs:
             if ($code -ne '502') { throw "upstream-dead: $code" }
             Write-Host "13. upstream-dead 502 OK"
 
+            # 14. 默认仅监听本机：经局域网地址连接不可用
+            Get-Process test_proxy -ErrorAction SilentlyContinue | Stop-Process -Force
+            Start-Sleep -Milliseconds 500
+            $ip = (Get-NetIPAddress -AddressFamily IPv4 |
+                   Where-Object { $_.IPAddress -notlike '127.*' -and $_.IPAddress -notlike '169.254.*' } |
+                   Select-Object -First 1).IPAddress
+            if (-not $ip) {
+                $ip = ([Net.Dns]::GetHostAddresses($env:COMPUTERNAME) |
+                       Where-Object { $_.AddressFamily -eq 'InterNetwork' -and $_.IPAddressToString -notlike '127.*' } |
+                       Select-Object -First 1).IPAddressToString
+            }
+            diag "14 lan-ip=$ip"
+            if (-not $ip) { throw 'lan-mode: no lan ip found' }
+            Start-Process .\test_proxy.exe -ArgumentList '-p','18080' -WindowStyle Hidden -RedirectStandardError proxy_err6.log
+            Start-Sleep -Seconds 2
+            $code = curl.exe -sS --max-time 8 -x "http://${ip}:18080" http://127.0.0.1:18081/index.html -o NUL -w "%{http_code}"
+            diag "14 local-only via-lan code=$code exit=$LASTEXITCODE"
+            if ($code -eq '200') { throw "local-only: lan addr unexpectedly reachable" }
+            Write-Host "14. local-only OK"
+
+            # 15. listen=all：局域网地址可用
+            Get-Process test_proxy -ErrorAction SilentlyContinue | Stop-Process -Force
+            Start-Sleep -Milliseconds 500
+            Start-Process .\test_proxy.exe -ArgumentList '-p','18080','-b','all' -WindowStyle Hidden -RedirectStandardError proxy_err7.log
+            Start-Sleep -Seconds 2
+            $code = curl.exe -sS --max-time 8 -x "http://${ip}:18080" http://127.0.0.1:18081/index.html -o NUL -w "%{http_code}"
+            diag "15 lan-mode via-lan code=$code"
+            if ($code -ne '200') { throw "lan-mode: $code" }
+            Write-Host "15. listen=all OK"
+
             Write-Host '--- proxy stderr ---'
-            Get-Content proxy_err.log, proxy_err2.log, proxy_err3.log, proxy_up.log, proxy_err4.log, proxy_err5.log -ErrorAction SilentlyContinue
+            Get-Content proxy_err.log, proxy_err2.log, proxy_err3.log, proxy_up.log, proxy_err4.log, proxy_err5.log, proxy_err6.log, proxy_err7.log -ErrorAction SilentlyContinue
           } catch {
             diag "FAILED: $($_.Exception.Message)"
             throw
@@ -207,6 +237,8 @@ jobs:
             proxy_up.log
             proxy_err4.log
             proxy_err5.log
+            proxy_err6.log
+            proxy_err7.log
             access_test.log
             up_acc.log
           if-no-files-found: ignore

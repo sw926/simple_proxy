@@ -1,6 +1,7 @@
 /* CI 测试入口：控制台版代理（仅 Windows），供自动化测试驱动。
- * 用法: test_proxy.exe [-p port] [-m off|blacklist|whitelist] [-l 名单文件]
- *                      [-a 访问日志文件] [-u 二级代理host:port] [-L 二级代理名单]
+ * 用法: test_proxy.exe [-p port] [-b local|all] [-m off|blacklist|whitelist]
+ *                      [-l 名单文件] [-a 访问日志文件]
+ *                      [-u 二级代理host:port] [-L 二级代理名单]
  * 运行 120 秒后自动退出。 */
 
 #include <stdio.h>
@@ -37,19 +38,20 @@ static void log_stderr(const char *line) {
 
 static void usage(void) {
     fprintf(stderr,
-            "usage: test_proxy.exe [-p port] [-m off|blacklist|whitelist] "
-            "[-l listfile] [-a accesslog] [-u upstream_host:port] "
-            "[-L upstream_listfile]\n");
+            "usage: test_proxy.exe [-p port] [-b local|all] "
+            "[-m off|blacklist|whitelist] [-l listfile] [-a accesslog] "
+            "[-u upstream_host:port] [-L upstream_listfile]\n");
 }
 
 int main(int argc, char **argv) {
-    int port = PROXY_DEFAULT_PORT, i;
+    int port = PROXY_DEFAULT_PORT, bind_lan = 0, i;
     const char *mode_s = "off", *list = NULL, *acc = NULL;
     const char *upaddr = NULL, *uplist = NULL;
     char err[160];
 
     for (i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "-p") && i + 1 < argc) port = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "-b") && i + 1 < argc) bind_lan = !strcmp(argv[++i], "all");
         else if (!strcmp(argv[i], "-m") && i + 1 < argc) mode_s = argv[++i];
         else if (!strcmp(argv[i], "-l") && i + 1 < argc) list = argv[++i];
         else if (!strcmp(argv[i], "-a") && i + 1 < argc) acc = argv[++i];
@@ -89,11 +91,12 @@ int main(int argc, char **argv) {
     }
 
     proxy_set_log(log_stderr);
-    if (proxy_start(port, err, sizeof err) != 0) {
+    if (proxy_start(port, bind_lan, err, sizeof err) != 0) {
         fprintf(stderr, "%s\n", err);
         return 1;
     }
-    fprintf(stderr, "test_proxy listening on 127.0.0.1:%d\n", port);
+    fprintf(stderr, "test_proxy listening on %s:%d\n",
+            bind_lan ? "0.0.0.0" : "127.0.0.1", port);
     fflush(stderr);
 
     Sleep(120000);

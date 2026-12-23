@@ -23,6 +23,7 @@ static HWND   g_hwnd;
 static HICON  g_icon;
 static UINT   g_msg_taskbar_created;
 static int    g_ok;              /* 代理是否在监听 */
+static int    g_listen_all;      /* 是否监听 0.0.0.0（局域网可用） */
 static wchar_t g_status[128];
 static wchar_t g_up_disp[160];   /* 状态行后缀：“ · 二级代理 → addr” 或空 */
 
@@ -90,6 +91,7 @@ static void apply_config(app_config *cfg) {
     char err[160], b[192];
     int n;
 
+    g_listen_all = cfg->listen_lan;
     proxy_set_access_log(cfg->log_enabled ? access_log_cb : NULL);
 
     /* 黑/白名单 */
@@ -157,8 +159,11 @@ static void set_status(int ok, const char *err_utf8) {
     wchar_t errw[128];
     g_ok = ok;
     if (ok) {
-        _snwprintf(g_status, 127, L"运行中  127.0.0.1:%d%s",
-                   proxy_port(), g_up_disp);
+        _snwprintf(g_status, 127, L"运行中  %s:%d%s%s",
+                   g_listen_all ? L"0.0.0.0" : L"127.0.0.1",
+                   proxy_port(),
+                   g_listen_all ? L"（局域网可用）" : L"",
+                   g_up_disp);
     } else if (err_utf8 && MultiByteToWideChar(CP_UTF8, 0, err_utf8, -1, errw, 128)) {
         _snwprintf(g_status, 127, L"启动失败：%s", errw);
     } else {
@@ -201,7 +206,7 @@ static void do_reload(void) {
     proxy_stop();
     config_load(&cfg);
     apply_config(&cfg);
-    if (proxy_start(cfg.port, err, sizeof err) == 0) {
+    if (proxy_start(cfg.port, cfg.listen_lan, err, sizeof err) == 0) {
         set_status(1, NULL);
         notify(NIM_MODIFY, L"pytest", L"配置已重新加载", NIIF_INFO);
     } else {
@@ -385,7 +390,7 @@ int tray_run(HINSTANCE hInst) {
 
     config_load(&cfg);
     apply_config(&cfg);
-    if (proxy_start(cfg.port, err, sizeof err) == 0)
+    if (proxy_start(cfg.port, cfg.listen_lan, err, sizeof err) == 0)
         set_status(1, NULL);
     else
         set_status(0, err);
